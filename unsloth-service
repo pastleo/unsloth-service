@@ -166,6 +166,27 @@ def unit_arg(value):
     return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
 
 
+def studio_unit_text(instance, studio_binary):
+    settings = "\n".join(
+        f"Environment={unit_arg(f'{key}={value}')}" for key, value in runtime_env(instance).items()
+    )
+    working_directory = str(instance.root).replace("%", "%%")
+    return f"""[Unit]
+Description=Unsloth Studio ({instance.name})
+
+[Service]
+WorkingDirectory={working_directory}
+{settings}
+UnsetEnvironment=ROCR_VISIBLE_DEVICES GPU_DEVICE_ORDINAL
+ExecStart=:{unit_arg(studio_binary)} studio --host 127.0.0.1 --port {instance.port} --no-cloudflare
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
+"""
+
+
 def install(args):
     check_available(args.name, args.port)
     instance = Instance(args.name, args.port, gpu_selection(args.gpu))
@@ -203,21 +224,9 @@ print("PyTorch GPU:", torch.cuda.get_device_name(0))
     print(listing, end="", flush=True)
 
     check_available(args.name, args.port)
-    settings = "\n".join(f"Environment={unit_arg(f'{key}={value}')}" for key, value in runtime_env(instance).items())
-    atomic_write(UNITS / instance.studio_unit, f"""[Unit]
-Description=Unsloth Studio ({instance.name})
-
-[Service]
-WorkingDirectory={unit_arg(instance.root)}
-{settings}
-UnsetEnvironment=ROCR_VISIBLE_DEVICES GPU_DEVICE_ORDINAL
-ExecStart=:{unit_arg(studio_binary)} studio --host 127.0.0.1 --port {instance.port} --no-cloudflare
-Restart=on-failure
-RestartSec=5s
-
-[Install]
-WantedBy=default.target
-""")
+    unit_path = UNITS / instance.studio_unit
+    atomic_write(unit_path, studio_unit_text(instance, studio_binary))
+    subprocess.run(["systemd-analyze", "--user", "verify", str(unit_path)], check=True)
     save_instance(instance)
     systemctl("daemon-reload")
     systemctl("enable", "--now", instance.studio_unit)
