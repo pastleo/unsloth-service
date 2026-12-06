@@ -36,8 +36,8 @@ unsloth-service load-models-at-boot enable      # choose an instance
 unsloth-service load-models-at-boot enable amd  # choose it by name
 unsloth-service load-models-at-boot save-now amd
 unsloth-service load-models-at-boot disable amd
-unsloth-service logs amd -f                     # follow snapshots and restores
-unsloth-service logs nvidia --studio -b
+unsloth-service load-models-at-boot logs amd -f # follow snapshots and restores
+unsloth-service logs nvidia -b                  # Studio service logs
 unsloth-service uninstall nvidia
 ```
 

@@ -371,6 +371,24 @@ def list_instances():
         print(f"{instance.name:16} {status.stdout.strip():12} {instance.port:5}  {instance.gpu}")
 
 
+def add_logs_command(commands, help_text):
+    logs = commands.add_parser("logs", help=help_text)
+    logs.add_argument("name", nargs="?")
+    logs.add_argument("-f", "--follow", action="store_true")
+    logs.add_argument("-b", "--boot", action="store_true")
+    logs.add_argument("-n", "--lines", type=int, default=50)
+    return logs
+
+
+def show_logs(args, *units):
+    command = ["journalctl", "--user", *(f"--unit={unit}" for unit in units), "--no-pager", f"--lines={args.lines}"]
+    if args.follow:
+        command.append("--follow")
+    if args.boot:
+        command.append("--boot")
+    return subprocess.run(command, check=False).returncode
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -396,12 +414,9 @@ def parse_args():
         subcommand = actions.add_parser(action, help=help_text)
         subcommand.add_argument("name", nargs="?")
     actions.choices["save-now"].add_argument("--allow-empty", action="store_true")
-    logs = commands.add_parser("logs", help="show journal entries for an instance")
-    logs.add_argument("name", nargs="?")
-    logs.add_argument("--studio", action="store_true", help="show Studio instead of snapshot and restore logs")
-    logs.add_argument("-f", "--follow", action="store_true")
-    logs.add_argument("-b", "--boot", action="store_true")
-    logs.add_argument("-n", "--lines", type=int, default=50)
+    add_logs_command(actions, "show snapshot and boot restore logs")
+    logs = add_logs_command(commands, "show Unsloth Studio service logs")
+    logs.add_argument("--studio", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("uninstall", help="remove a managed service or detach an adopted one").add_argument("name")
     args = parser.parse_args()
     if hasattr(args, "port") and not 1024 <= args.port <= 65535:
@@ -429,7 +444,11 @@ def main():
         instance = select_instance(args.name)
         if instance is None:
             return 0
+        if args.command == "logs":
+            return show_logs(args, instance.studio_unit)
         if args.command == "load-models-at-boot":
+            if args.action == "logs":
+                return show_logs(args, instance.snapshot_unit, instance.restore_unit)
             if args.action in {"enable", "disable"}:
                 with (REGISTRY.parent / "lock").open("a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -443,14 +462,6 @@ def main():
                 saved = snapshot_action(instance, args.action, getattr(args, "allow_empty", False))
                 if args.action == "save-now" and not saved:
                     return 1
-        else:
-            units = (instance.studio_unit,) if args.studio else (instance.snapshot_unit, instance.restore_unit)
-            command = ["journalctl", "--user", *(f"--unit={unit}" for unit in units), "--no-pager", f"--lines={args.lines}"]
-            if args.follow:
-                command.append("--follow")
-            if args.boot:
-                command.append("--boot")
-            return subprocess.run(command, check=False).returncode
     except (KeeperError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"unsloth-service: {error}", file=sys.stderr)
         if (
