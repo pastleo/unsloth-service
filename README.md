@@ -27,26 +27,38 @@ To manage an existing `unsloth-studio.service` without interrupting it:
 ```
 
 `adopt` records the existing GPU and port rather than reconfiguring Studio.
-If the old standalone Model Keeper units exist, it reuses their timer and
-profile and directs subsequent timer runs to this CLI. It does not restart
-Studio or the timer.
+It does not restart Studio. If the old standalone Model Keeper exists,
+the new workflow can reuse its saved API key.
 
 ```sh
 unsloth-service list
-unsloth-service models           # choose instance, then models
-unsloth-service models nvidia    # skip the instance picker
-unsloth-service logs amd -f      # follow model checks
+unsloth-service load-models-at-boot enable      # choose an instance
+unsloth-service load-models-at-boot enable amd  # choose it by name
+unsloth-service load-models-at-boot save-now amd
+unsloth-service load-models-at-boot disable amd
+unsloth-service logs amd -f                     # follow snapshots and restores
 unsloth-service logs nvidia --studio -b
 unsloth-service uninstall nvidia
 ```
 
-In `models`, use a separate full-access API key for that instance. The key is
-saved privately as soon as Studio verifies it. The app waits for all selected
-models (including exact GGUF quants) to be resident before enabling the timer.
-The timer runs at user-manager startup and every ten minutes. An inference-only
-key can still be used for remote clients.
+Use a full-access Studio API key for the chosen instance. The key is saved
+privately as soon as Studio verifies it. Enabling takes an initial snapshot
+and removes the old periodic reload timer, if present.
+
+Every ten minutes the watcher reads Studio's serving model list. The restore
+service also takes a final snapshot before Studio stops during a clean shutdown.
+These snapshots do not load or unload models. A failed check, a model switch
+in progress, an empty list, or a process-only local checkpoint reference leaves
+the last usable snapshot in place. To intentionally remember no models, run
+`unsloth-service load-models-at-boot save-now amd --allow-empty` while Studio
+has no serving models.
+
+On the next boot, the one-shot service loads the last snapshot once, then checks
+which models are serving. It uses exact GGUF quants and the launch settings the
+API reported, with Studio's saved model settings filling in missing values.
+Browser-only presets and per-request generation settings are not captured.
+The restore skips an instance that's already serving or loading models.
 
 Uninstall stops and removes a managed instance's user units and keeps its
-runtime, Studio data, and model selection. For an adopted instance it detaches
-management and restores the old keeper command if applicable; it does not
-stop the original Studio service.
+runtime, Studio data, and snapshot. For an adopted instance it detaches
+management without stopping the original Studio service.

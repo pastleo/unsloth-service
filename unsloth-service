@@ -15,7 +15,7 @@ import sys
 import tempfile
 from urllib.request import urlopen
 
-from keeper import KeeperError, Studio, atomic_write, configure, reconcile
+from keeper import KeeperError, Studio, atomic_write, read_key, restore_models, snapshot_models, verify_key
 
 
 HOME = Path.home()
@@ -46,18 +46,26 @@ class Instance:
         return LEGACY_STUDIO if self.adopted else f"unsloth-studio@{self.name}.service"
 
     @property
-    def keeper_unit(self):
-        return LEGACY_KEEPER if self.legacy_keeper else f"unsloth-model-keeper@{self.name}.service"
+    def snapshot_unit(self):
+        return f"unsloth-model-snapshot@{self.name}.service"
+
+    @property
+    def restore_unit(self):
+        return f"unsloth-model-restore@{self.name}.service"
 
     @property
     def timer_unit(self):
-        return LEGACY_TIMER if self.legacy_keeper else f"unsloth-model-keeper@{self.name}.timer"
+        return f"unsloth-model-snapshot@{self.name}.timer"
 
     @property
     def profile(self):
         if self.legacy_keeper:
             return HOME / ".config/unsloth-model-keeper/profile.json"
         return REGISTRY.parent / "profiles" / self.name / "profile.json"
+
+    @property
+    def snapshot(self):
+        return REGISTRY.parent / "profiles" / self.name / "snapshot.json"
 
     @property
     def root(self):
@@ -242,14 +250,6 @@ print("PyTorch GPU:", torch.cuda.get_device_name(0))
     print(f"{instance.name} is healthy at http://127.0.0.1:{instance.port}")
 
 
-def keeper_command(instance):
-    return f":{unit_arg(CLI)} reconcile {instance.name}"
-
-
-def keeper_environment():
-    return f"Environment={unit_arg(f'XDG_CONFIG_HOME={CONFIG}')}"
-
-
 def adopt(args):
     check_available(args.name, args.port, adopted=True)
     systemctl("is-active", "--quiet", LEGACY_STUDIO)
@@ -260,55 +260,103 @@ def adopt(args):
     instance.root_id = Studio(instance.port).wait_ready().get("studio_root_id") or ""
     link_cli()
     save_instance(instance)
-    if instance.legacy_keeper:
-        atomic_write(LEGACY_OVERRIDE, f"""[Service]
-{keeper_environment()}
-ExecStart=
-ExecStart={keeper_command(instance)}
-""")
-        systemctl("daemon-reload")
     print(f"Adopted {LEGACY_STUDIO} as {instance.name} without restarting it.")
 
 
-def enable_keeper(instance):
-    if not instance.legacy_keeper:
-        atomic_write(UNITS / instance.keeper_unit, f"""[Unit]
-Description=Keep selected Unsloth models loaded ({instance.name})
+def remove_reload_keeper(instance):
+    old = LEGACY_KEEPER.removesuffix(".service") if instance.legacy_keeper else f"unsloth-model-keeper@{instance.name}"
+    timer = f"{old}.timer"
+    if (UNITS / timer).is_file():
+        systemctl("disable", "--now", timer)
+        (UNITS / timer).unlink()
+    if instance.legacy_keeper:
+        LEGACY_OVERRIDE.unlink(missing_ok=True)
+    else:
+        (UNITS / f"{old}.service").unlink(missing_ok=True)
+
+
+def enable_restore(instance):
+    studio = verify_key(instance.port, instance.root_id, instance.profile)
+    if studio is None:
+        return
+    if not snapshot_models(studio, instance.snapshot, allow_empty=not instance.snapshot.exists()):
+        raise KeeperError("Could not take an initial snapshot. Try again when Studio is idle.")
+    remove_reload_keeper(instance)
+    credential_path = str(instance.profile).replace("%", "%%")
+    credentials = f"""Environment={unit_arg(f'XDG_CONFIG_HOME={CONFIG}')}
+LoadCredential=profile.json:{credential_path}"""
+    command = f"{unit_arg(CLI)} load-models-at-boot"
+    snapshot = f"{command} snapshot {instance.name}"
+    atomic_write(UNITS / instance.restore_unit, f"""[Unit]
+Description=Restore Unsloth models at boot and snapshot before shutdown ({instance.name})
 After={instance.studio_unit}
 Requisite={instance.studio_unit}
 
 [Service]
 Type=oneshot
-{keeper_environment()}
-LoadCredential={unit_arg(f"profile.json:{instance.profile}")}
-ExecStart={keeper_command(instance)}
-TimeoutStartSec=0
+RemainAfterExit=yes
+{credentials}
+ExecStart=:{command} restore {instance.name}
+ExecStop=:{snapshot}
+TimeoutStartSec=45min
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=default.target
 """)
-        atomic_write(UNITS / instance.timer_unit, f"""[Unit]
-Description=Check selected Unsloth models ({instance.name})
+    atomic_write(UNITS / instance.snapshot_unit, f"""[Unit]
+Description=Snapshot serving Unsloth models ({instance.name})
+After={instance.restore_unit} {instance.studio_unit}
+Requisite={instance.studio_unit}
+
+[Service]
+Type=oneshot
+{credentials}
+ExecStart=:{snapshot}
+TimeoutStartSec=30s
+""")
+    atomic_write(UNITS / instance.timer_unit, f"""[Unit]
+Description=Remember serving Unsloth models every ten minutes ({instance.name})
 
 [Timer]
-OnStartupSec=15s
 OnCalendar=*:0/10
 
 [Install]
 WantedBy=timers.target
 """)
+    subprocess.run(
+        ["systemd-analyze", "--user", "verify", *(str(UNITS / unit) for unit in (
+            instance.restore_unit, instance.snapshot_unit, instance.timer_unit
+        ))], check=True,
+    )
     systemctl("daemon-reload")
-    systemctl("enable", "--now", instance.timer_unit)
-    print(f"{instance.timer_unit} is active.")
+    systemctl("enable", "--now", instance.restore_unit, instance.timer_unit)
+    print(f"{instance.name}: boot restore and snapshot timer are enabled.")
+
+
+def disable_restore(instance):
+    for unit in (instance.timer_unit, instance.restore_unit):
+        if (UNITS / unit).is_file():
+            systemctl("disable", "--now", unit)
+    for unit in (instance.timer_unit, instance.snapshot_unit, instance.restore_unit):
+        (UNITS / unit).unlink(missing_ok=True)
+    remove_reload_keeper(instance)
+    systemctl("daemon-reload")
+
+
+def snapshot_action(instance, action, allow_empty=False):
+    credentials = os.environ.get("CREDENTIALS_DIRECTORY")
+    profile = Path(credentials) / "profile.json" if credentials and action == "restore" else instance.profile
+    studio = Studio(instance.port, read_key(profile))
+    studio.wait_ready(instance.root_id, wait=45 if action == "restore" else 0)
+    if action == "restore":
+        restore_models(studio, instance.snapshot)
+    else:
+        return snapshot_models(studio, instance.snapshot, allow_empty=allow_empty)
 
 
 def uninstall(instance):
-    if instance.legacy_keeper:
-        LEGACY_OVERRIDE.unlink(missing_ok=True)
-    else:
-        if (UNITS / instance.timer_unit).is_file():
-            systemctl("disable", "--now", instance.timer_unit)
-        if (UNITS / instance.keeper_unit).is_file():
-            systemctl("stop", instance.keeper_unit)
-        for unit in (instance.timer_unit, instance.keeper_unit):
-            (UNITS / unit).unlink(missing_ok=True)
+    disable_restore(instance)
     if not instance.adopted and (UNITS / instance.studio_unit).is_file():
         systemctl("disable", "--now", instance.studio_unit)
         (UNITS / instance.studio_unit).unlink()
@@ -336,19 +384,25 @@ def parse_args():
     legacy.add_argument("--gpu", required=True, help="GPU already configured for the service; no settings are changed")
     legacy.add_argument("--port", type=int, default=8888)
     commands.add_parser("list", help="show configured instances")
-    for name, help_text in (
-        ("models", "choose an instance and configure which models to keep loaded"),
-        ("logs", "show journal entries for an instance"),
+    boot = commands.add_parser("load-models-at-boot", help="remember live models and restore them at boot")
+    actions = boot.add_subparsers(dest="action", required=True)
+    for action, help_text in (
+        ("enable", "enable snapshots and boot restore"),
+        ("disable", "remove the watcher timer and boot restore service"),
+        ("save-now", "take a snapshot of the models serving now"),
+        ("snapshot", "capture live models from a systemd service"),
+        ("restore", "restore the previous boot's snapshot once"),
     ):
-        command = commands.add_parser(name, help=help_text)
-        command.add_argument("name", nargs="?")
-    logs = commands.choices["logs"]
-    logs.add_argument("--studio", action="store_true", help="show Studio logs instead of Model Keeper logs")
+        subcommand = actions.add_parser(action, help=help_text)
+        subcommand.add_argument("name", nargs="?")
+    actions.choices["save-now"].add_argument("--allow-empty", action="store_true")
+    logs = commands.add_parser("logs", help="show journal entries for an instance")
+    logs.add_argument("name", nargs="?")
+    logs.add_argument("--studio", action="store_true", help="show Studio instead of snapshot and restore logs")
     logs.add_argument("-f", "--follow", action="store_true")
     logs.add_argument("-b", "--boot", action="store_true")
     logs.add_argument("-n", "--lines", type=int, default=50)
     commands.add_parser("uninstall", help="remove a managed service or detach an adopted one").add_argument("name")
-    commands.add_parser("reconcile", help="run an instance's model check once").add_argument("name")
     args = parser.parse_args()
     if hasattr(args, "port") and not 1024 <= args.port <= 65535:
         parser.error("port must be between 1024 and 65535")
@@ -375,25 +429,36 @@ def main():
         instance = select_instance(args.name)
         if instance is None:
             return 0
-        if args.command == "models":
-            if configure(instance.port, instance.profile, instance.root_id):
+        if args.command == "load-models-at-boot":
+            if args.action in {"enable", "disable"}:
                 with (REGISTRY.parent / "lock").open("a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     if load_instances().get(instance.name) != instance:
-                        raise KeeperError("The instance changed during setup; run models again.")
-                    enable_keeper(instance)
-        elif args.command == "reconcile":
-            reconcile(instance.port, instance.profile, instance.root_id)
+                        raise KeeperError("The instance changed during setup; try again.")
+                    if args.action == "enable":
+                        enable_restore(instance)
+                    else:
+                        disable_restore(instance)
+            else:
+                saved = snapshot_action(instance, args.action, getattr(args, "allow_empty", False))
+                if args.action == "save-now" and not saved:
+                    return 1
         else:
-            unit = instance.studio_unit if args.studio else instance.keeper_unit
-            command = ["journalctl", "--user", "--unit", unit, "--no-pager", f"--lines={args.lines}"]
+            units = (instance.studio_unit,) if args.studio else (instance.snapshot_unit, instance.restore_unit)
+            command = ["journalctl", "--user", *(f"--unit={unit}" for unit in units), "--no-pager", f"--lines={args.lines}"]
             if args.follow:
                 command.append("--follow")
             if args.boot:
                 command.append("--boot")
             return subprocess.run(command, check=False).returncode
-    except (KeeperError, OSError, subprocess.CalledProcessError) as error:
+    except (KeeperError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"unsloth-service: {error}", file=sys.stderr)
+        if (
+            args.command == "load-models-at-boot" and args.action == "restore"
+            and os.environ.get("CREDENTIALS_DIRECTORY")
+        ):
+            # Keep the systemd service armed for its shutdown snapshot after a failed restore.
+            return 0
         return 1
     except (KeyboardInterrupt, EOFError):
         return 130
