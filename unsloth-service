@@ -1,0 +1,395 @@
+#!/usr/bin/python3
+"""Install and manage independent Unsloth Studio services as your user."""
+
+import argparse
+from dataclasses import asdict, dataclass
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from urllib.request import urlopen
+
+from keeper import KeeperError, Studio, atomic_write, configure, reconcile
+
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
+REGISTRY = CONFIG / "unsloth-service/instances"
+UNITS = CONFIG / "systemd/user"
+CLI = HOME / ".local/bin/unsloth-service"
+INSTALLER = "https://unsloth.ai/install.sh"
+LEGACY_STUDIO = "unsloth-studio.service"
+LEGACY_KEEPER = "unsloth-model-keeper.service"
+LEGACY_TIMER = "unsloth-model-keeper.timer"
+LEGACY_OVERRIDE = UNITS / f"{LEGACY_KEEPER}.d/unsloth-service.conf"
+NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+@dataclass
+class Instance:
+    name: str
+    port: int
+    gpu: str
+    adopted: bool = False
+    legacy_keeper: bool = False
+    root_id: str = ""
+
+    @property
+    def studio_unit(self):
+        return LEGACY_STUDIO if self.adopted else f"unsloth-studio@{self.name}.service"
+
+    @property
+    def keeper_unit(self):
+        return LEGACY_KEEPER if self.legacy_keeper else f"unsloth-model-keeper@{self.name}.service"
+
+    @property
+    def timer_unit(self):
+        return LEGACY_TIMER if self.legacy_keeper else f"unsloth-model-keeper@{self.name}.timer"
+
+    @property
+    def profile(self):
+        if self.legacy_keeper:
+            return HOME / ".config/unsloth-model-keeper/profile.json"
+        return REGISTRY.parent / "profiles" / self.name / "profile.json"
+
+    @property
+    def root(self):
+        return DATA / "unsloth-service/instances" / self.name
+
+
+def systemctl(*args, check=True, capture_output=False):
+    return subprocess.run(
+        ["systemctl", "--user", *args], check=check, text=True, capture_output=capture_output
+    )
+
+
+def load_instances():
+    instances = {}
+    for record in sorted(REGISTRY.glob("*.json")):
+        try:
+            instance = Instance(**json.loads(record.read_text(encoding="utf-8")))
+            if instance.name != record.stem or not NAME_PATTERN.fullmatch(instance.name):
+                raise ValueError("instance name does not match its file")
+        except (TypeError, ValueError) as error:
+            raise KeeperError(f"Invalid instance record {record}: {error}") from error
+        instances[instance.name] = instance
+    return instances
+
+
+def save_instance(instance):
+    atomic_write(REGISTRY / f"{instance.name}.json", json.dumps(asdict(instance), indent=2) + "\n")
+
+
+def select_instance(name):
+    instances = load_instances()
+    if name:
+        if name not in instances:
+            raise KeeperError(f"Unknown instance: {name}")
+        return instances[name]
+    if not instances:
+        raise KeeperError("No instances yet. Run unsloth-service install or adopt.")
+    choices = list(instances.values())
+    for number, instance in enumerate(choices, 1):
+        print(f"{number}. {instance.name}   {instance.gpu}   http://127.0.0.1:{instance.port}")
+    while True:
+        answer = input("Choose an instance (blank cancels): ").strip()
+        if not answer:
+            return None
+        if answer.isascii() and answer.isdigit() and 1 <= int(answer) <= len(choices):
+            return choices[int(answer) - 1]
+        print("Choose one of the displayed numbers.")
+
+
+def check_available(name, port, adopted=False):
+    if not NAME_PATTERN.fullmatch(name):
+        raise KeeperError("Use a lowercase instance name with up to 32 letters, numbers or hyphens.")
+    for instance in load_instances().values():
+        if instance.name == name or instance.port == port or (adopted and instance.adopted):
+            raise KeeperError(f"Conflicts with instance {instance.name} on port {instance.port}.")
+    if not adopted:
+        with socket.socket() as listener:
+            try:
+                listener.bind(("127.0.0.1", port))
+            except OSError as error:
+                raise KeeperError(f"Cannot use local port {port}: {error}") from error
+
+
+def gpu_selection(value):
+    vendor, _, selector = value.partition(":")
+    if vendor == "amd" and re.fullmatch(r"[0-9]+", selector):
+        return f"amd:{int(selector)}"
+    if vendor != "nvidia" or not re.fullmatch(r"[0-9]+|GPU-[0-9a-fA-F-]+", selector):
+        raise KeeperError("Choose amd:<HIP index> or nvidia:<index or GPU UUID>.")
+    command = ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"]
+    devices = subprocess.check_output(command, text=True).splitlines()
+    for device in devices:
+        index, _, uuid = (part.strip() for part in device.partition(","))
+        if selector in (index, uuid):
+            return f"nvidia:{uuid}"
+    raise KeeperError(f"NVIDIA device {selector} was not found.")
+
+
+def runtime_env(instance):
+    vendor, _, selector = instance.gpu.partition(":")
+    amd = vendor == "amd"
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "huggingface/hub"
+    return {
+        "UNSLOTH_HOME": str(instance.root),
+        "UNSLOTH_STUDIO_HOME": str(instance.root / "studio"),
+        "UNSLOTH_LLAMA_CPP_PATH": str(instance.root / "llama.cpp"),
+        "UNSLOTH_LLAMA_CPP_BACKEND": "rocm" if amd else "cuda",
+        "UNSLOTH_FORCE_ROCM_TORCH": "1" if amd else "0",
+        "HF_HUB_CACHE": str(cache),
+        "CUDA_VISIBLE_DEVICES": "" if amd else selector,
+        "HIP_VISIBLE_DEVICES": selector if amd else "",
+    }
+
+
+def link_cli():
+    target = Path(__file__).resolve()
+    CLI.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        CLI.symlink_to(target)
+    except FileExistsError:
+        if not CLI.is_symlink() or CLI.resolve() != target:
+            raise KeeperError(f"{CLI} already exists. Move it aside before installing.")
+
+
+def unit_arg(value):
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def install(args):
+    check_available(args.name, args.port)
+    instance = Instance(args.name, args.port, gpu_selection(args.gpu))
+    link_cli()
+    studio_binary = instance.root / "studio/bin/unsloth"
+    env = {**os.environ, **runtime_env(instance)}
+    # Do not carry another install's GPU masks or torch index into this one.
+    for key in ("ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "UNSLOTH_NO_TORCH",
+                "UNSLOTH_TORCH_INDEX_URL", "UNSLOTH_TORCH_INDEX_FAMILY", "UNSLOTH_TORCH_BACKEND"):
+        env.pop(key, None)
+    env.update(
+        UNSLOTH_SKIP_AUTOSTART="1", UNSLOTH_INSTALL_SYSTEMD="0", UNSLOTH_PYTHON=args.python
+    )
+    with tempfile.TemporaryDirectory(prefix="unsloth-service-") as temporary:
+        installer = Path(temporary) / "install.sh"
+        with urlopen(INSTALLER, timeout=30) as response, installer.open("wb") as output:
+            shutil.copyfileobj(response, output)
+        subprocess.run(["sh", str(installer)], env=env, check=True)
+
+    subprocess.run([str(studio_binary), "studio", "verify-install"], env=env, check=True)
+    python = instance.root / "studio/unsloth_studio/bin/python"
+    amd = instance.gpu.startswith("amd:")
+    test = """import sys, torch
+assert bool(torch.version.hip) == (sys.argv[1] == "amd")
+assert torch.cuda.is_available() and torch.cuda.device_count() == 1
+print("PyTorch GPU:", torch.cuda.get_device_name(0))
+"""
+    subprocess.run([str(python), "-c", test, "amd" if amd else "nvidia"], env=env, check=True)
+    listing = subprocess.check_output(
+        [str(instance.root / "llama.cpp/llama-server"), "--list-devices"], env=env, text=True
+    )
+    devices = re.findall(r"^\s*(ROCm|CUDA|Vulkan)\d+:", listing, re.MULTILINE)
+    if devices != ["ROCm" if amd else "CUDA"]:
+        raise KeeperError(f"llama.cpp did not see exactly one {instance.gpu} device:\n{listing}")
+    print(listing, end="", flush=True)
+
+    check_available(args.name, args.port)
+    settings = "\n".join(f"Environment={unit_arg(f'{key}={value}')}" for key, value in runtime_env(instance).items())
+    atomic_write(UNITS / instance.studio_unit, f"""[Unit]
+Description=Unsloth Studio ({instance.name})
+
+[Service]
+WorkingDirectory={unit_arg(instance.root)}
+{settings}
+UnsetEnvironment=ROCR_VISIBLE_DEVICES GPU_DEVICE_ORDINAL
+ExecStart=:{unit_arg(studio_binary)} studio --host 127.0.0.1 --port {instance.port} --no-cloudflare
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
+""")
+    save_instance(instance)
+    systemctl("daemon-reload")
+    systemctl("enable", "--now", instance.studio_unit)
+    instance.root_id = Studio(instance.port).wait_ready().get("studio_root_id") or ""
+    save_instance(instance)
+    lingering = subprocess.run(
+        ["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"],
+        capture_output=True,
+        text=True,
+    )
+    if lingering.stdout.strip() != "yes":
+        print("Starts at login. Enable systemd lingering if you also want it before login.")
+    print(f"{instance.name} is healthy at http://127.0.0.1:{instance.port}")
+
+
+def keeper_command(instance):
+    return f":{unit_arg(CLI)} reconcile {instance.name}"
+
+
+def keeper_environment():
+    return f"Environment={unit_arg(f'XDG_CONFIG_HOME={CONFIG}')}"
+
+
+def adopt(args):
+    check_available(args.name, args.port, adopted=True)
+    systemctl("is-active", "--quiet", LEGACY_STUDIO)
+    if LEGACY_OVERRIDE.exists():
+        raise KeeperError(f"An adoption override already exists: {LEGACY_OVERRIDE}")
+    instance = Instance(args.name, args.port, gpu_selection(args.gpu), adopted=True)
+    instance.legacy_keeper = all((UNITS / unit).is_file() for unit in (LEGACY_KEEPER, LEGACY_TIMER))
+    instance.root_id = Studio(instance.port).wait_ready().get("studio_root_id") or ""
+    link_cli()
+    save_instance(instance)
+    if instance.legacy_keeper:
+        atomic_write(LEGACY_OVERRIDE, f"""[Service]
+{keeper_environment()}
+ExecStart=
+ExecStart={keeper_command(instance)}
+""")
+        systemctl("daemon-reload")
+    print(f"Adopted {LEGACY_STUDIO} as {instance.name} without restarting it.")
+
+
+def enable_keeper(instance):
+    if not instance.legacy_keeper:
+        atomic_write(UNITS / instance.keeper_unit, f"""[Unit]
+Description=Keep selected Unsloth models loaded ({instance.name})
+After={instance.studio_unit}
+Requisite={instance.studio_unit}
+
+[Service]
+Type=oneshot
+{keeper_environment()}
+LoadCredential={unit_arg(f"profile.json:{instance.profile}")}
+ExecStart={keeper_command(instance)}
+TimeoutStartSec=0
+""")
+        atomic_write(UNITS / instance.timer_unit, f"""[Unit]
+Description=Check selected Unsloth models ({instance.name})
+
+[Timer]
+OnStartupSec=15s
+OnCalendar=*:0/10
+
+[Install]
+WantedBy=timers.target
+""")
+    systemctl("daemon-reload")
+    systemctl("enable", "--now", instance.timer_unit)
+    print(f"{instance.timer_unit} is active.")
+
+
+def uninstall(instance):
+    if instance.legacy_keeper:
+        LEGACY_OVERRIDE.unlink(missing_ok=True)
+    else:
+        if (UNITS / instance.timer_unit).is_file():
+            systemctl("disable", "--now", instance.timer_unit)
+        if (UNITS / instance.keeper_unit).is_file():
+            systemctl("stop", instance.keeper_unit)
+        for unit in (instance.timer_unit, instance.keeper_unit):
+            (UNITS / unit).unlink(missing_ok=True)
+    if not instance.adopted and (UNITS / instance.studio_unit).is_file():
+        systemctl("disable", "--now", instance.studio_unit)
+        (UNITS / instance.studio_unit).unlink()
+    systemctl("daemon-reload")
+    (REGISTRY / f"{instance.name}.json").unlink()
+    print(f"Removed {instance.name} from unsloth-service. Its data was kept.")
+
+
+def list_instances():
+    for instance in load_instances().values():
+        status = systemctl("is-active", instance.studio_unit, check=False, capture_output=True)
+        print(f"{instance.name:16} {status.stdout.strip():12} {instance.port:5}  {instance.gpu}")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    new = commands.add_parser("install", help="install and start an isolated Studio instance")
+    new.add_argument("name")
+    new.add_argument("--gpu", required=True, help="amd:<HIP index> or nvidia:<index or GPU UUID>")
+    new.add_argument("--port", type=int, required=True)
+    new.add_argument("--python", default="3.13", help="Python version for the official installer")
+    legacy = commands.add_parser("adopt", help="register the existing unsloth-studio.service without restarting it")
+    legacy.add_argument("name")
+    legacy.add_argument("--gpu", required=True, help="GPU already configured for the service; no settings are changed")
+    legacy.add_argument("--port", type=int, default=8888)
+    commands.add_parser("list", help="show configured instances")
+    for name, help_text in (
+        ("models", "choose an instance and configure which models to keep loaded"),
+        ("logs", "show journal entries for an instance"),
+    ):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("name", nargs="?")
+    logs = commands.choices["logs"]
+    logs.add_argument("--studio", action="store_true", help="show Studio logs instead of Model Keeper logs")
+    logs.add_argument("-f", "--follow", action="store_true")
+    logs.add_argument("-b", "--boot", action="store_true")
+    logs.add_argument("-n", "--lines", type=int, default=50)
+    commands.add_parser("uninstall", help="remove a managed service or detach an adopted one").add_argument("name")
+    commands.add_parser("reconcile", help="run an instance's model check once").add_argument("name")
+    args = parser.parse_args()
+    if hasattr(args, "port") and not 1024 <= args.port <= 65535:
+        parser.error("port must be between 1024 and 65535")
+    return args
+
+
+def main():
+    args = parse_args()
+    try:
+        if args.command in {"install", "adopt", "uninstall"}:
+            REGISTRY.mkdir(parents=True, mode=0o700, exist_ok=True)
+            with (REGISTRY.parent / "lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if args.command == "install":
+                    install(args)
+                elif args.command == "adopt":
+                    adopt(args)
+                else:
+                    uninstall(select_instance(args.name))
+            return 0
+        if args.command == "list":
+            list_instances()
+            return 0
+        instance = select_instance(args.name)
+        if instance is None:
+            return 0
+        if args.command == "models":
+            if configure(instance.port, instance.profile, instance.root_id):
+                with (REGISTRY.parent / "lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    if load_instances().get(instance.name) != instance:
+                        raise KeeperError("The instance changed during setup; run models again.")
+                    enable_keeper(instance)
+        elif args.command == "reconcile":
+            reconcile(instance.port, instance.profile, instance.root_id)
+        else:
+            unit = instance.studio_unit if args.studio else instance.keeper_unit
+            command = ["journalctl", "--user", "--unit", unit, "--no-pager", f"--lines={args.lines}"]
+            if args.follow:
+                command.append("--follow")
+            if args.boot:
+                command.append("--boot")
+            return subprocess.run(command, check=False).returncode
+    except (KeeperError, OSError, subprocess.CalledProcessError) as error:
+        print(f"unsloth-service: {error}", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
